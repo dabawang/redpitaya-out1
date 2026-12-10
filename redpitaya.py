@@ -3,7 +3,7 @@ import queue
 import threading
 import tkinter as tk
 from contextlib import contextmanager
-from math import isclose, isfinite
+from math import isclose, isfinite, sin, tau
 from time import monotonic
 from tkinter import ttk
 
@@ -73,6 +73,7 @@ ADC_RATE = 125_000_000
 SCOPE_MS_PER_DIV = (TABLE_SIZE / ADC_RATE * 100, TABLE_SIZE * 65536 / ADC_RATE * 100)
 CHANNELS = (1, 2)
 TRACE_COLORS = ("#56e2bf", "#70aaff")
+WAVEFORMS = ("方波", "直流", "正弦波", "单脉冲", "锯齿波", "三角波")
 AUTO_RATE = "自动"
 RATE_PRESETS = {
     f"{ADC_RATE / decimation / 1_000_000:.7g}": decimation
@@ -172,17 +173,36 @@ def turn_off(host, channel):
             raise RuntimeError(f"板子未确认 OUT{channel} 关闭。")
 
 
-def output_square(host, channel, frequency, low, high, duty, seconds, cancel, report,
-                  scope_settings=None, publish=None):
+def waveform_table(waveform, low, high, duty):
+    if waveform == "直流":
+        return [high] * TABLE_SIZE
+    if waveform in ("方波", "单脉冲"):
+        high_count = min(TABLE_SIZE - 1, max(1, round(TABLE_SIZE * duty / 100)))
+        return [high] * high_count + [low] * (TABLE_SIZE - high_count)
+    span = high - low
+    if waveform == "正弦波":
+        return [low + span * (1 + sin(tau * index / TABLE_SIZE)) / 2 for index in range(TABLE_SIZE)]
+    if waveform == "锯齿波":
+        return [low + span * index / (TABLE_SIZE - 1) for index in range(TABLE_SIZE)]
+    if waveform == "三角波":
+        return [low + span * (1 - abs(2 * index / TABLE_SIZE - 1)) for index in range(TABLE_SIZE)]
+    raise ValueError("无法识别波形类型。")
+
+
+def output_waveform(host, channel, waveform, frequency, low, high, duty, seconds, cancel, report,
+                    scope_settings=None, publish=None):
     source = f"SOUR{channel}"
     output = f"OUTPUT{channel}:STATE"
-    scale = max(abs(low), abs(high))
-    high_count = min(TABLE_SIZE - 1, max(1, round(TABLE_SIZE * duty / 100)))
-    levels = [high / scale] * high_count + [low / scale] * (TABLE_SIZE - high_count)
+    scale = max(abs(low), abs(high)) or 1.0
+    levels = waveform_table(waveform, low / scale, high / scale, duty)
     table = ",".join(format(level, ".9g") for level in levels)
     expected = dict(frequency_hz=frequency, amplitude_v=scale, offset_v=0.0, template=levels)
     periods = frequency * seconds
-    hardware_timed = 1 <= periods <= 65536 and isclose(periods, round(periods), abs_tol=1e-9, rel_tol=0)
+    hardware_timed = waveform == "单脉冲" or (
+        waveform != "直流" and 1 <= round(periods) <= 65536
+        and isclose(periods, round(periods), abs_tol=1e-9, rel_tol=0)
+    )
+    cycles = 1 if waveform == "单脉冲" else round(periods)
 
     with scpi_session(host, PORT) as (query, write):
         if switch_is_on(query, f"{output}?"):
@@ -204,12 +224,12 @@ def output_square(host, channel, frequency, low, high, duty, seconds, cancel, re
             verify_parameters(query, expected, source)
             if hardware_timed:
                 for command in (
-                    f"{source}:BURS:STAT BURST", f"{source}:BURS:NCYC {round(periods)}",
+                    f"{source}:BURS:STAT BURST", f"{source}:BURS:NCYC {cycles}",
                     f"{source}:BURS:NOR 1", f"{source}:BURS:LASTVALUE 0",
                 ):
                     write(command)
                 if (query(f"{source}:BURS:STAT?").strip('"').upper() != "BURST"
-                        or int(query(f"{source}:BURS:NCYC?")) != round(periods)
+                        or int(query(f"{source}:BURS:NCYC?")) != cycles
                         or int(query(f"{source}:BURS:NOR?")) != 1):
                     raise RuntimeError("单次输出参数读回不符。")
             if scope_settings is not None and not cancel.is_set():
@@ -222,7 +242,7 @@ def output_square(host, channel, frequency, low, high, duty, seconds, cancel, re
                     if not cancel.is_set():
                         write(f"{source}:TRIG:INT")
                         timing = "硬件计数" if hardware_timed else "电脑计时，时长约为设定值"
-                        report(f"正在输出 · {seconds:g} 秒 · {timing}")
+                        report(f"正在输出{waveform} · {seconds:g} 秒 · {timing}")
                         cancel.wait(seconds)
                 finally:
                     try:
@@ -250,9 +270,9 @@ def output_square(host, channel, frequency, low, high, duty, seconds, cancel, re
 class GeneratorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Red Pitaya 方波发生器与示波器")
-        self.root.geometry("1130x560")
-        self.root.minsize(960, 535)
+        self.root.title("Red Pitaya 波形发生器与示波器")
+        self.root.geometry("1130x650")
+        self.root.minsize(960, 620)
         self.events = queue.Queue()
         self.cancel = {channel: threading.Event() for channel in CHANNELS}
         self.actions = dict.fromkeys(CHANNELS)
@@ -264,6 +284,7 @@ class GeneratorApp:
         self.pending_sync = None
         self.closing = False
         self.entries = {}
+        self.waveforms = {}
         self.level_previews = {}
         self.output_status = {}
         self.start_buttons = {}
@@ -273,7 +294,7 @@ class GeneratorApp:
         body.pack(fill="both", expand=True)
         panel = ttk.Frame(body, width=385)
         panel.pack(side="left", fill="y", padx=(0, 20))
-        ttk.Label(panel, text="双通道方波发生器", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(panel, text="双通道波形发生器", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
         ttk.Label(panel, text="Red Pitaya · SCPI TCP 5000", padding=(0, 2, 0, 14)).pack(anchor="w")
 
         connection = ttk.LabelFrame(panel, text="设备连接", padding=10)
@@ -300,14 +321,22 @@ class GeneratorApp:
         self.output_tabs.add(settings, text=f"OUT{channel}")
         settings.columnconfigure(1, weight=1)
         entries = self.entries[channel] = {}
+        ttk.Label(settings, text="波形").grid(row=0, column=0, sticky="w", pady=3)
+        selector = ttk.Combobox(settings, values=WAVEFORMS, state="readonly")
+        selector.set("方波")
+        selector.grid(row=0, column=1, sticky="ew", pady=3)
+        selector.bind("<<ComboboxSelected>>", lambda event: self.configure_waveform(channel))
+        self.waveforms[channel] = selector
         for row, (key, label, default, unit) in enumerate((
             ("frequency", "频率", "50000", "Hz"),
             ("low", "低电平", "0", "V"),
             ("high", "高电平", "1", "V"),
+            ("dc", "直流电平", "0.5", "V"),
             ("bias", "偏置电压", "0", "V"),
             ("duty", "占空比", "50", "%"),
+            ("width", "高电平脉宽", "1", "ms"),
             ("seconds", "输出时长", "10", "秒"),
-        )):
+        ), start=1):
             ttk.Label(settings, text=label).grid(row=row, column=0, sticky="w", padx=(0, 20), pady=3)
             entry = ttk.Entry(settings)
             entry.grid(row=row, column=1, sticky="ew", pady=3)
@@ -316,21 +345,21 @@ class GeneratorApp:
             entries[key] = entry
         self.level_previews[channel] = tk.StringVar()
         ttk.Label(settings, textvariable=self.level_previews[channel], wraplength=340).grid(
-            row=len(entries), column=0, columnspan=3, sticky="w", pady=(7, 0)
+            row=len(entries) + 1, column=0, columnspan=3, sticky="w", pady=(7, 0)
         )
-        for key in ("low", "high", "bias"):
+        for key in ("low", "high", "bias", "dc"):
             entries[key].bind("<KeyRelease>", lambda event: self.update_level_preview(channel))
-        self.update_level_preview(channel)
+        self.configure_waveform(channel)
 
         buttons = ttk.Frame(settings)
-        buttons.grid(row=len(entries) + 1, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        buttons.grid(row=len(entries) + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
         self.start_buttons[channel] = ttk.Button(buttons, text="开始输出", command=lambda: self.start(channel))
         self.start_buttons[channel].pack(side="left")
         self.stop_buttons[channel] = ttk.Button(buttons, text=f"关闭 OUT{channel}", command=lambda: self.stop(channel))
         self.stop_buttons[channel].pack(side="left", padx=10)
         self.output_status[channel] = tk.StringVar(value="等待操作")
         ttk.Label(settings, textvariable=self.output_status[channel], wraplength=340).grid(
-            row=len(entries) + 2, column=0, columnspan=3, sticky="w", pady=(9, 0)
+            row=len(entries) + 3, column=0, columnspan=3, sticky="w", pady=(9, 0)
         )
 
     def build_scope(self, parent):
@@ -362,7 +391,7 @@ class GeneratorApp:
         self.rate_selector.bind("<<ComboboxSelected>>", self.select_scope_rate)
         self.auto_timebase = None
         self.sync_output = tk.BooleanVar(value=False)
-        ttk.Checkbutton(panel, text="输出时同步采集（用 OUT1 首个脉冲触发）",
+        ttk.Checkbutton(panel, text="输出时同步采集（用 OUT1 启动触发）",
                         variable=self.sync_output).pack(anchor="w", pady=(9, 4))
         ttk.Label(panel, text="各路量程须与对应输入跳线一致。").pack(anchor="w")
         view_controls = ttk.Frame(panel)
@@ -707,8 +736,27 @@ class GeneratorApp:
 
     def output_levels(self, channel):
         entries = self.entries[channel]
-        low, high, bias = (float(entries[key].get()) for key in ("low", "high", "bias"))
+        bias = float(entries["bias"].get())
+        if self.waveforms[channel].get() == "直流":
+            dc = float(entries["dc"].get()) + bias
+            return dc, dc
+        low, high = (float(entries[key].get()) for key in ("low", "high"))
         return low + bias, high + bias
+
+    def configure_waveform(self, channel):
+        waveform = self.waveforms[channel].get()
+        inactive = {
+            "frequency": waveform in ("直流", "单脉冲"),
+            "low": waveform == "直流",
+            "high": waveform == "直流",
+            "dc": waveform != "直流",
+            "duty": waveform != "方波",
+            "width": waveform != "单脉冲",
+            "seconds": waveform == "单脉冲",
+        }
+        for key, disabled in inactive.items():
+            self.entries[channel][key].config(state="disabled" if disabled else "normal")
+        self.update_level_preview(channel)
 
     def update_level_preview(self, channel):
         preview = self.level_previews[channel]
@@ -719,8 +767,12 @@ class GeneratorApp:
         except ValueError:
             preview.set("请输入有效的电平和偏置。")
             return
-        warning = "" if -1 <= low < high <= 1 else "（须满足低电平 < 高电平，且在 ±1 V 内）"
-        preview.set(f"叠加偏置后：{low:g} 至 {high:g} V{warning}")
+        if self.waveforms[channel].get() == "直流":
+            warning = "" if -1 <= high <= 1 else "（须在 ±1 V 内）"
+            preview.set(f"叠加偏置后：{high:g} V{warning}")
+        else:
+            warning = "" if -1 <= low < high <= 1 else "（须满足低电平 < 高电平，且在 ±1 V 内）"
+            preview.set(f"叠加偏置后：{low:g} 至 {high:g} V{warning}")
 
     def start(self, channel):
         host = self.address()
@@ -728,8 +780,21 @@ class GeneratorApp:
             return
         status = self.output_status[channel]
         entries = self.entries[channel]
+        waveform = self.waveforms[channel].get()
+        dc = waveform == "直流"
+        pulse = waveform == "单脉冲"
         try:
-            frequency, duty, seconds = (float(entries[key].get()) for key in ("frequency", "duty", "seconds"))
+            if pulse:
+                width_ms = float(entries["width"].get())
+                if not 0.001 <= width_ms <= 50_000:
+                    status.set("单脉冲宽度须在 0.001 至 50,000 ms 之间。")
+                    return
+                seconds = width_ms / 500
+                frequency = 1 / seconds
+            else:
+                seconds = float(entries["seconds"].get())
+                frequency = 1.0 if dc else float(entries["frequency"].get())
+            duty = float(entries["duty"].get()) if waveform == "方波" else 50.0
             low, high = self.output_levels(channel)
             if not all(isfinite(value) for value in (frequency, low, high, duty, seconds)):
                 raise ValueError()
@@ -738,11 +803,13 @@ class GeneratorApp:
             return
         if not 0.01 <= frequency <= 50_000_000:
             status.set("频率须在 0.01 至 50,000,000 Hz 之间。")
-        elif not -1 <= low < high <= 1:
+        elif dc and not -1 <= high <= 1:
+            status.set("直流电平叠加偏置后须在 ±1 V 内。")
+        elif not dc and not -1 <= low < high <= 1:
             status.set("叠加偏置后的高低电平须在 ±1 V 内，高电平须大于低电平。")
         elif not 0 < duty < 100:
             status.set("占空比须大于 0% 且小于 100%。")
-        elif not 1 <= seconds <= threading.TIMEOUT_MAX:
+        elif not pulse and not 1 <= seconds <= threading.TIMEOUT_MAX:
             status.set("时长须至少为 1 秒，且在系统计时范围内。")
         else:
             synced = channel == 1 and self.sync_output.get()
@@ -755,8 +822,8 @@ class GeneratorApp:
                     self.draw_scope()
                     self.scope_status.set("等待 OUT1 触发，输出结束后显示本次采样。")
                 status.set("正在写入并核对板上参数…")
-                self.launch(channel, "output", lambda: output_square(
-                    host, channel, frequency, low, high, duty, seconds, self.cancel[channel],
+                self.launch(channel, "output", lambda: output_waveform(
+                    host, channel, waveform, frequency, low, high, duty, seconds, self.cancel[channel],
                     lambda message: self.events.put(("progress", channel, message, True)),
                     scope_settings=settings, publish=self.publish_scope,
                 ), sync=settings is not None)
