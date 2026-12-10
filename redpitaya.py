@@ -49,18 +49,18 @@ def switch_is_on(query, command="OUTPUT1:STATE?"):
     raise RuntimeError(f"{command} 返回了无法识别的状态：{state!r}")
 
 
-def verify_parameters(query, expected):
-    for cmd, value in (("SOUR1:FUNC?", "ARBITRARY"), ("SOUR1:BURS:STAT?", "CONTINUOUS"),
-                       ("SOUR1:TRIG:SOUR?", "INT")):
+def verify_parameters(query, expected, source):
+    for cmd, value in ((f"{source}:FUNC?", "ARBITRARY"), (f"{source}:BURS:STAT?", "CONTINUOUS"),
+                       (f"{source}:TRIG:SOUR?", "INT")):
         if query(cmd).strip('"').upper() != value:
             raise RuntimeError(f"{cmd} 与设置不符。")
-    if switch_is_on(query, "SOUR1:SWEEP:STATE?"):
+    if switch_is_on(query, f"{source}:SWEEP:STATE?"):
         raise RuntimeError("扫频仍在运行。")
-    for cmd, key in (("SOUR1:FREQ:FIX?", "frequency_hz"), ("SOUR1:VOLT?", "amplitude_v"),
-                     ("SOUR1:VOLT:OFFS?", "offset_v")):
+    for cmd, key in ((f"{source}:FREQ:FIX?", "frequency_hz"), (f"{source}:VOLT?", "amplitude_v"),
+                     (f"{source}:VOLT:OFFS?", "offset_v")):
         if not isclose(float(query(cmd)), expected[key], rel_tol=1e-5, abs_tol=1e-5):
             raise RuntimeError(f"{cmd} 与设置不符。")
-    reply = query("SOUR1:TRAC:DATA:DATA?", max_reply_bytes=524288)
+    reply = query(f"{source}:TRAC:DATA:DATA?", max_reply_bytes=524288)
     stored = [float(item) for item in reply.strip("{}").split(",")]
     if len(stored) != len(expected["template"]) or any(
         abs(a - b) > 1e-5 for a, b in zip(stored, expected["template"])
@@ -71,27 +71,40 @@ PORT = 5000
 TABLE_SIZE = 16384
 ADC_RATE = 125_000_000
 SCOPE_MS_PER_DIV = (TABLE_SIZE / ADC_RATE * 100, TABLE_SIZE * 65536 / ADC_RATE * 100)
+CHANNELS = (1, 2)
+TRACE_COLORS = ("#56e2bf", "#70aaff")
+AUTO_RATE = "自动"
+RATE_PRESETS = {
+    f"{ADC_RATE / decimation / 1_000_000:.7g}": decimation
+    for decimation in (1, 2, 4, 8, 16, 32, 64, 125, 250, 500, 1250, 2500, 12500, 65536)
+}
+
+
+def scope_decimation(ms_per_div):
+    target = ms_per_div * ADC_RATE / (100 * TABLE_SIZE)
+    if target >= 16:
+        return min(65536, round(target))
+    return min((1, 2, 4, 8, 16), key=lambda value: abs(value - target))
 
 
 class ScopeCapture:
     def __init__(self, query, write, settings):
         self.query = query
         self.write = write
-        self.input_range, ms_per_div = settings
-        target = ms_per_div * ADC_RATE / (100 * TABLE_SIZE)
-        self.decimation = (round(target) if target >= 16 else
-                           min((1, 2, 4, 8, 16), key=lambda value: abs(value - target)))
+        self.input_ranges, ms_per_div = settings
+        self.decimation = scope_decimation(ms_per_div)
         self.rate = ADC_RATE / self.decimation
 
     def configure(self):
         for cmd in (
             "ACQ:RST", f"ACQ:DEC:F {self.decimation}", "ACQ:AVG OFF",
-            f"ACQ:SOUR1:GAIN {self.input_range}", "ACQ:DATA:FORMAT ASCII",
+            f"ACQ:SOUR1:GAIN {self.input_ranges[0]}", f"ACQ:SOUR2:GAIN {self.input_ranges[1]}",
+            "ACQ:DATA:FORMAT ASCII",
             "ACQ:DATA:UNITS VOLTS", "ACQ:TRIG:DLY 0",
         ):
             self.write(cmd)
         if int(self.query("ACQ:DEC:F?")) != self.decimation or int(self.query("ACQ:TRIG:DLY?")) != 0:
-            raise RuntimeError("IN1 时基或触发位置读回不符。")
+            raise RuntimeError("示波器时基或触发位置读回不符。")
 
     def arm(self, trigger, cancel):
         self.write("ACQ:START")
@@ -104,17 +117,23 @@ class ScopeCapture:
         deadline = monotonic() + TABLE_SIZE / self.rate + 2
         while not cancel.is_set():
             if switch_is_on(self.query, "ACQ:TRIG:FILL?"):
-                raw = self.query("ACQ:SOUR1:DATA?", max_reply_bytes=524288)
-                if not (raw.startswith("{") and raw.endswith("}")):
-                    raise RuntimeError("IN1 采样回包格式异常。")
-                samples = [float(value) for value in raw[1:-1].split(",")]
-                if len(samples) != TABLE_SIZE or not all(map(isfinite, samples)):
-                    raise RuntimeError("IN1 未返回 16,384 个有效采样点。")
-                publish(samples, self.rate, self.input_range, trigger)
+                self.write("ACQ:STOP")
+                traces = [self.read_channel(channel) for channel in CHANNELS]
+                if not cancel.is_set():
+                    publish(traces, self.rate, self.input_ranges, trigger)
                 return
             if monotonic() >= deadline:
-                raise TimeoutError("IN1 采集超时。请检查触发设置及 SCPI 服务。")
+                raise TimeoutError("示波器采集超时。请检查触发设置及 SCPI 服务。")
             cancel.wait(0.02)
+
+    def read_channel(self, channel):
+        raw = self.query(f"ACQ:SOUR{channel}:DATA?", max_reply_bytes=524288)
+        if not (raw.startswith("{") and raw.endswith("}")):
+            raise RuntimeError(f"IN{channel} 采样回包格式异常。")
+        samples = [float(value) for value in raw[1:-1].split(",")]
+        if len(samples) != TABLE_SIZE or not all(map(isfinite, samples)):
+            raise RuntimeError(f"IN{channel} 未返回 16,384 个有效采样点。")
+        return samples
 
 
 def stop_capture(host):
@@ -122,30 +141,41 @@ def stop_capture(host):
         write("ACQ:STOP")
 
 
-def observe_input(host, settings, cancel, publish):
+def observe_input(host, settings, cancel, publish, timebase_updates):
     with scpi_session(host, PORT) as (query, write):
         scope = ScopeCapture(query, write, settings)
         try:
             scope.configure()
             while not cancel.is_set():
+                next_timebase = None
+                while True:
+                    try:
+                        next_timebase = timebase_updates.get_nowait()
+                    except queue.Empty:
+                        break
+                if next_timebase is not None and scope_decimation(next_timebase) != scope.decimation:
+                    scope = ScopeCapture(query, write, (scope.input_ranges, next_timebase))
+                    scope.configure()
                 if scope.arm("NOW", cancel):
                     scope.read("NOW", cancel, publish)
-                    write("ACQ:STOP")
                     cancel.wait(0.12)
         finally:
             stop_capture(host)
-    return "IN1 观察已停止。"
+    return "观察已停止。"
 
 
-def turn_off(host):
+def turn_off(host, channel):
+    output = f"OUTPUT{channel}:STATE"
     with scpi_session(host, PORT) as (query, write):
-        write("OUTPUT1:STATE OFF")
-        if switch_is_on(query):
-            raise RuntimeError("板子未确认 OUT1 关闭。")
+        write(f"{output} OFF")
+        if switch_is_on(query, f"{output}?"):
+            raise RuntimeError(f"板子未确认 OUT{channel} 关闭。")
 
 
-def output_square(host, frequency, low, high, duty, seconds, cancel, report,
+def output_square(host, channel, frequency, low, high, duty, seconds, cancel, report,
                   scope_settings=None, publish=None):
+    source = f"SOUR{channel}"
+    output = f"OUTPUT{channel}:STATE"
     scale = max(abs(low), abs(high))
     high_count = min(TABLE_SIZE - 1, max(1, round(TABLE_SIZE * duty / 100)))
     levels = [high / scale] * high_count + [low / scale] * (TABLE_SIZE - high_count)
@@ -155,32 +185,32 @@ def output_square(host, frequency, low, high, duty, seconds, cancel, report,
     hardware_timed = 1 <= periods <= 65536 and isclose(periods, round(periods), abs_tol=1e-9, rel_tol=0)
 
     with scpi_session(host, PORT) as (query, write):
-        if switch_is_on(query):
-            raise RuntimeError("OUT1 已开启。请先点击「关闭 OUT1」。")
+        if switch_is_on(query, f"{output}?"):
+            raise RuntimeError(f"OUT{channel} 已开启。请先点击「关闭 OUT{channel}」。")
         if cancel.is_set():
-            return "已取消。板子报告 OUT1 已关闭。"
+            return f"已取消。板子报告 OUT{channel} 已关闭。"
         scope = None
         try:
             for command in (
-                "SOUR1:SWEEP:STATE OFF", "SOUR1:BURS:STAT CONTINUOUS",
-                "SOUR1:VOLT:OFFS 0", "SOUR1:FUNC ARBITRARY",
-                "SOUR1:TRAC:DATA:DATA " + table, f"SOUR1:VOLT {scale:.9g}",
-                f"SOUR1:FREQ:FIX {frequency:.9g}", "SOUR1:INITVALUE 0",
-                "SOUR1:TRIG:SOUR INT",
+                f"{source}:SWEEP:STATE OFF", f"{source}:BURS:STAT CONTINUOUS",
+                f"{source}:VOLT:OFFS 0", f"{source}:FUNC ARBITRARY",
+                f"{source}:TRAC:DATA:DATA " + table, f"{source}:VOLT {scale:.9g}",
+                f"{source}:FREQ:FIX {frequency:.9g}", f"{source}:INITVALUE 0",
+                f"{source}:TRIG:SOUR INT",
             ):
                 if cancel.is_set():
-                    return "已取消。OUT1 已确认关闭。"
+                    return f"已取消。OUT{channel} 已确认关闭。"
                 write(command)
-            verify_parameters(query, expected)
+            verify_parameters(query, expected, source)
             if hardware_timed:
                 for command in (
-                    "SOUR1:BURS:STAT BURST", f"SOUR1:BURS:NCYC {round(periods)}",
-                    "SOUR1:BURS:NOR 1", "SOUR1:BURS:LASTVALUE 0",
+                    f"{source}:BURS:STAT BURST", f"{source}:BURS:NCYC {round(periods)}",
+                    f"{source}:BURS:NOR 1", f"{source}:BURS:LASTVALUE 0",
                 ):
                     write(command)
-                if (query("SOUR1:BURS:STAT?").strip('"').upper() != "BURST"
-                        or int(query("SOUR1:BURS:NCYC?")) != round(periods)
-                        or int(query("SOUR1:BURS:NOR?")) != 1):
+                if (query(f"{source}:BURS:STAT?").strip('"').upper() != "BURST"
+                        or int(query(f"{source}:BURS:NCYC?")) != round(periods)
+                        or int(query(f"{source}:BURS:NOR?")) != 1):
                     raise RuntimeError("单次输出参数读回不符。")
             if scope_settings is not None and not cancel.is_set():
                 scope = ScopeCapture(query, write, scope_settings)
@@ -188,22 +218,22 @@ def output_square(host, frequency, low, high, duty, seconds, cancel, report,
                 scope.arm("AWG_PE", cancel)
             if not cancel.is_set():
                 try:
-                    write("OUTPUT1:STATE ON")
+                    write(f"{output} ON")
                     if not cancel.is_set():
-                        write("SOUR1:TRIG:INT")
+                        write(f"{source}:TRIG:INT")
                         timing = "硬件计数" if hardware_timed else "电脑计时，时长约为设定值"
                         report(f"正在输出 · {seconds:g} 秒 · {timing}")
                         cancel.wait(seconds)
                 finally:
                     try:
-                        turn_off(host)
+                        turn_off(host, channel)
                     except Exception as error:
-                        raise RuntimeError(f"无法确认 OUT1 关闭。请检查连接后点击「关闭 OUT1」。{error}") from error
+                        raise RuntimeError(f"无法确认 OUT{channel} 关闭。请检查连接后点击「关闭 OUT{channel}」。{error}") from error
             if scope is not None and not cancel.is_set():
                 try:
                     scope.read("AWG_PE", cancel, publish)
                 except Exception as error:
-                    raise RuntimeError(f"OUT1 已关闭，但同步采集失败。{error}") from error
+                    raise RuntimeError(f"OUT{channel} 已关闭，但同步采集失败。{error}") from error
         finally:
             try:
                 if scope is not None:
@@ -211,10 +241,10 @@ def output_square(host, frequency, low, high, duty, seconds, cancel, report,
             finally:
                 if hardware_timed:
                     with scpi_session(host, PORT) as (_, restore):
-                        restore("SOUR1:BURS:STAT CONTINUOUS")
+                        restore(f"{source}:BURS:STAT CONTINUOUS")
     if cancel.is_set():
-        return "已停止。OUT1 已确认关闭。"
-    return "输出完成。OUT1 已确认关闭。"
+        return f"已停止。OUT{channel} 已确认关闭。"
+    return f"输出完成。OUT{channel} 已确认关闭。"
 
 
 class GeneratorApp:
@@ -224,8 +254,9 @@ class GeneratorApp:
         self.root.geometry("1130x560")
         self.root.minsize(960, 535)
         self.events = queue.Queue()
-        self.cancel = threading.Event()
-        self.action = None
+        self.cancel = {channel: threading.Event() for channel in CHANNELS}
+        self.actions = dict.fromkeys(CHANNELS)
+        self.connecting = False
         self.scope_cancel = threading.Event()
         self.scope_running = False
         self.scope_stopping = False
@@ -233,12 +264,16 @@ class GeneratorApp:
         self.pending_sync = None
         self.closing = False
         self.entries = {}
+        self.level_previews = {}
+        self.output_status = {}
+        self.start_buttons = {}
+        self.stop_buttons = {}
 
         body = ttk.Frame(root, padding=20)
         body.pack(fill="both", expand=True)
         panel = ttk.Frame(body, width=385)
         panel.pack(side="left", fill="y", padx=(0, 20))
-        ttk.Label(panel, text="OUT1 方波发生器", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(panel, text="双通道方波发生器", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
         ttk.Label(panel, text="Red Pitaya · SCPI TCP 5000", padding=(0, 2, 0, 14)).pack(anchor="w")
 
         connection = ttk.LabelFrame(panel, text="设备连接", padding=10)
@@ -250,9 +285,21 @@ class GeneratorApp:
         self.connect_button = ttk.Button(connection, text="检查连接", command=self.connect)
         self.connect_button.pack(side="left", padx=(10, 0))
 
-        settings = ttk.LabelFrame(panel, text="输出参数", padding=10)
-        settings.pack(fill="x", pady=12)
+        self.status = tk.StringVar(value="请确认板子的 SCPI TCP 服务已启动。")
+        ttk.Label(panel, textvariable=self.status, wraplength=355, padding=(0, 5, 0, 0)).pack(anchor="w")
+        self.output_tabs = ttk.Notebook(panel, width=355)
+        self.output_tabs.pack(fill="x", pady=10)
+        for channel in CHANNELS:
+            self.build_output_tab(channel)
+        self.build_scope(body)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(75, self.poll)
+
+    def build_output_tab(self, channel):
+        settings = ttk.Frame(self.output_tabs, padding=10)
+        self.output_tabs.add(settings, text=f"OUT{channel}")
         settings.columnconfigure(1, weight=1)
+        entries = self.entries[channel] = {}
         for row, (key, label, default, unit) in enumerate((
             ("frequency", "频率", "50000", "Hz"),
             ("low", "低电平", "0", "V"),
@@ -266,95 +313,304 @@ class GeneratorApp:
             entry.grid(row=row, column=1, sticky="ew", pady=3)
             entry.insert(0, default)
             ttk.Label(settings, text=unit, width=5).grid(row=row, column=2, padx=(10, 0))
-            self.entries[key] = entry
-        self.level_preview = tk.StringVar()
-        ttk.Label(settings, textvariable=self.level_preview).grid(
-            row=len(self.entries), column=0, columnspan=3, sticky="w", pady=(7, 0)
+            entries[key] = entry
+        self.level_previews[channel] = tk.StringVar()
+        ttk.Label(settings, textvariable=self.level_previews[channel], wraplength=340).grid(
+            row=len(entries), column=0, columnspan=3, sticky="w", pady=(7, 0)
         )
         for key in ("low", "high", "bias"):
-            self.entries[key].bind("<KeyRelease>", self.update_level_preview)
-        self.update_level_preview()
+            entries[key].bind("<KeyRelease>", lambda event: self.update_level_preview(channel))
+        self.update_level_preview(channel)
 
-        buttons = ttk.Frame(panel)
-        buttons.pack(fill="x")
-        self.start_button = ttk.Button(buttons, text="开始输出", command=self.start)
-        self.start_button.pack(side="left")
-        self.stop_button = ttk.Button(buttons, text="关闭 OUT1", command=self.stop)
-        self.stop_button.pack(side="left", padx=10)
-        self.status = tk.StringVar(value="请确认板子的 SCPI TCP 服务已启动。")
-        ttk.Label(panel, textvariable=self.status, wraplength=355, padding=(0, 14, 0, 0)).pack(anchor="w")
-        self.build_scope(body)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.after(75, self.poll)
+        buttons = ttk.Frame(settings)
+        buttons.grid(row=len(entries) + 1, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.start_buttons[channel] = ttk.Button(buttons, text="开始输出", command=lambda: self.start(channel))
+        self.start_buttons[channel].pack(side="left")
+        self.stop_buttons[channel] = ttk.Button(buttons, text=f"关闭 OUT{channel}", command=lambda: self.stop(channel))
+        self.stop_buttons[channel].pack(side="left", padx=10)
+        self.output_status[channel] = tk.StringVar(value="等待操作")
+        ttk.Label(settings, textvariable=self.output_status[channel], wraplength=340).grid(
+            row=len(entries) + 2, column=0, columnspan=3, sticky="w", pady=(9, 0)
+        )
 
     def build_scope(self, parent):
-        panel = ttk.LabelFrame(parent, text="IN1 示波器", padding=12)
+        panel = ttk.LabelFrame(parent, text="双通道示波器", padding=12)
         panel.pack(side="left", fill="both", expand=True)
         controls = ttk.Frame(panel)
         controls.pack(fill="x")
-        ttk.Label(controls, text="量程").pack(side="left")
-        self.scope_range = ttk.Combobox(controls, values=("LV", "HV"), state="readonly", width=4)
-        self.scope_range.set("LV")
-        self.scope_range.pack(side="left", padx=(5, 12))
+        self.scope_ranges = {}
+        for channel in CHANNELS:
+            ttk.Label(controls, text=f"IN{channel}").pack(side="left")
+            selector = ttk.Combobox(controls, values=("LV", "HV"), state="readonly", width=3)
+            selector.set("LV")
+            selector.pack(side="left", padx=(5, 12))
+            self.scope_ranges[channel] = selector
         ttk.Label(controls, text="时基 (ms/格)").pack(side="left")
         self.scope_time = ttk.Entry(controls, width=8)
         self.scope_time.insert(0, "0.02")
         self.scope_time.pack(side="left", padx=(5, 12))
+        self.scope_time.bind("<Return>", self.apply_scope_timebase)
         self.scope_button = ttk.Button(controls, text="开始观察", command=self.toggle_scope)
         self.scope_button.pack(side="left")
+        rate_controls = ttk.Frame(panel)
+        rate_controls.pack(fill="x", pady=(7, 0))
+        ttk.Label(rate_controls, text="采样率 (MS/s)").pack(side="left")
+        self.rate_selector = ttk.Combobox(rate_controls, values=(AUTO_RATE, *RATE_PRESETS),
+                                          state="readonly", width=11)
+        self.rate_selector.set(AUTO_RATE)
+        self.rate_selector.pack(side="left", padx=(5, 8))
+        self.rate_selector.bind("<<ComboboxSelected>>", self.select_scope_rate)
+        self.auto_timebase = None
         self.sync_output = tk.BooleanVar(value=False)
         ttk.Checkbutton(panel, text="输出时同步采集（用 OUT1 首个脉冲触发）",
                         variable=self.sync_output).pack(anchor="w", pady=(9, 4))
-        ttk.Label(panel, text="同步测量时连接 OUT1 → IN1，量程须与 IN1 跳线一致。").pack(anchor="w")
+        ttk.Label(panel, text="各路量程须与对应输入跳线一致。").pack(anchor="w")
+        view_controls = ttk.Frame(panel)
+        view_controls.pack(fill="x", pady=(6, 0))
+        ttk.Label(view_controls, text="操作轴").pack(side="left")
+        self.view_axes = ttk.Combobox(view_controls, values=("双轴", "横轴", "纵轴"),
+                                      state="readonly", width=5)
+        self.view_axes.set("双轴")
+        self.view_axes.pack(side="left", padx=(5, 8))
+        ttk.Button(view_controls, text="复位视图", command=self.reset_view).pack(side="left")
+        ttk.Label(view_controls, text="滚轮缩放 · 左键拖动").pack(side="left", padx=8)
         self.scope_status = tk.StringVar(value="等待采集")
         ttk.Label(panel, textvariable=self.scope_status, padding=(0, 6, 0, 4)).pack(anchor="w")
         self.plot = tk.Canvas(panel, width=530, height=380, bg="#101c2b", highlightthickness=0)
         self.plot.pack(fill="both", expand=True)
         self.scope_frame = None
+        self.view_key = None
+        self.view_x = (0.0, 1.0)
+        self.view_y = (-1.0, 1.0)
+        self.drag_position = None
         self.plot.bind("<Configure>", self.draw_scope)
+        self.plot.bind("<MouseWheel>", self.zoom_view)
+        self.plot.bind("<ButtonPress-1>", self.begin_pan)
+        self.plot.bind("<B1-Motion>", self.pan_view)
+        self.plot.bind("<ButtonRelease-1>", self.end_pan)
+
+    def plot_bounds(self):
+        return 58, 34, self.plot.winfo_width() - 20, self.plot.winfo_height() - 46
+
+    def input_limit(self):
+        return 20 if self.scope_frame and "HV" in self.scope_frame[2] else 1
+
+    def reset_view(self):
+        limit = self.input_limit()
+        self.view_x, self.view_y = (0.0, 1.0), (-limit, limit)
+        self.drag_position = None
+        self.draw_scope()
+
+    @staticmethod
+    def zoom_axis(bounds, anchor, factor, limits):
+        start, end = bounds
+        span = end - start
+        new_span = max(limits[0], min(limits[1], span * factor))
+        pivot = start + span * anchor
+        return pivot - new_span * anchor, pivot + new_span * (1 - anchor)
+
+    @staticmethod
+    def keep_inside_capture(bounds):
+        start, end = bounds
+        span = min(1.0, end - start)
+        start = max(0.0, min(1.0 - span, start))
+        return start, start + span
+
+    def expand_capture(self, factor):
+        if self.rate_selector.get() != AUTO_RATE:
+            self.scope_status.set("采样率已锁定。切换到自动或选择更低的采样率可扩大采集窗口。")
+            return
+        try:
+            current = float(self.scope_time.get())
+        except ValueError:
+            current = 0.02
+        low, high = SCOPE_MS_PER_DIV
+        if not low <= current <= high:
+            current = 0.02
+        decimation = scope_decimation(current)
+        if decimation == 65536:
+            if not self.scope_running:
+                self.scope_status.set("已到最大采集时基。开始观察或重新同步采集后生效。")
+            return
+        next_step = decimation * 2 if decimation < 16 else decimation + 1
+        requested = max(next_step * low, current * factor)
+        target = min(high, requested)
+        self.set_scope_time_text(f"{target:.12g}")
+        self.request_timebase(target)
+
+    def zoom_view(self, event):
+        left, top, right, bottom = self.plot_bounds()
+        if not (left <= event.x < right and top <= event.y < bottom) or not event.delta:
+            return
+        factor = 0.8 ** max(-8, min(8, event.delta / 120))
+        axes = self.view_axes.get()
+        if axes != "纵轴":
+            span = self.view_x[1] - self.view_x[0]
+            self.view_x = self.keep_inside_capture(self.zoom_axis(
+                self.view_x, (event.x - left) / (right - left), factor, (8 / TABLE_SIZE, 1.0)
+            ))
+            if factor > 1 and span * factor > 1.0:
+                self.expand_capture(span * factor)
+        if axes != "横轴":
+            limit = self.input_limit()
+            self.view_y = self.zoom_axis(self.view_y, (bottom - event.y) / (bottom - top),
+                                         factor, (0.0001, 8.0 * limit))
+        self.draw_scope()
+        return "break"
+
+    def begin_pan(self, event):
+        left, top, right, bottom = self.plot_bounds()
+        if left <= event.x < right and top <= event.y < bottom:
+            self.drag_position = (event.x, event.y)
+            self.plot.config(cursor="fleur")
+
+    def pan_view(self, event):
+        if self.drag_position is None:
+            return
+        left, top, right, bottom = self.plot_bounds()
+        if right <= left or bottom <= top:
+            return
+        x, y = self.drag_position
+        self.drag_position = event.x, event.y
+        axes = self.view_axes.get()
+        if axes != "纵轴":
+            start, end = self.view_x
+            shift = (x - event.x) * (end - start) / (right - left)
+            self.view_x = self.keep_inside_capture((start + shift, end + shift))
+        if axes != "横轴":
+            start, end = self.view_y
+            shift = (event.y - y) * (end - start) / (bottom - top)
+            self.view_y = start + shift, end + shift
+        self.draw_scope()
+
+    def end_pan(self, _event=None):
+        self.drag_position = None
+        self.plot.config(cursor="")
 
     def draw_scope(self, _event=None):
         canvas = self.plot
         canvas.delete("all")
-        left, top = 58, 20
-        right, bottom = canvas.winfo_width() - 20, canvas.winfo_height() - 46
+        left, top, right, bottom = self.plot_bounds()
         if right <= left or bottom <= top:
             return
         mid = (left + right) / 2
-        samples, rate, input_range, trigger = self.scope_frame or ([], 1, "LV", "")
-        limit = 1 if input_range == "LV" else 20
-        span_ms = len(samples) / rate * 1000
+        traces, rate, _, trigger = self.scope_frame or ([], 1, ("LV", "LV"), "")
+        x_min, x_max = self.view_x
+        y_min, y_max = self.view_y
+        x_span, y_span = x_max - x_min, y_max - y_min
+        triggered = trigger == "AWG_PE"
+        x_zero = 0.5 if triggered else 0.0
+        span_ms = TABLE_SIZE / rate * 1000
+        for channel, color in zip(CHANNELS, TRACE_COLORS):
+            canvas.create_text(left + 75 * (channel - 1), 14, text=f"━ IN{channel}", anchor="w", fill=color)
         for division in range(11):
             x = left + (right - left) * division / 10
             canvas.create_line(x, top, x, bottom, fill="#33475b")
-            if samples and division % 2 == 0:
-                tick = division / 10 - (0.5 if trigger == "AWG_PE" else 0)
-                canvas.create_text(x, bottom + 12, text=f"{tick * span_ms:.3g}", fill="#dae4ee")
+            if traces and division % 2 == 0:
+                tick = (x_min + x_span * division / 10 - x_zero) * span_ms
+                canvas.create_text(x, bottom + 12, text=f"{tick:.4g}", fill="#dae4ee")
         for division in range(5):
             y = top + (bottom - top) * division / 4
-            canvas.create_line(left, y, right, y, fill="#586f83" if division == 2 else "#33475b")
-            canvas.create_text(left - 6, y, text=f"{limit * (1 - division / 2):g}", anchor="e", fill="#dae4ee")
+            canvas.create_line(left, y, right, y, fill="#33475b")
+            voltage = y_max - y_span * division / 4
+            canvas.create_text(left - 6, y, text=f"{voltage:.4g}", anchor="e", fill="#dae4ee")
+        if y_min < 0 < y_max:
+            zero_y = top + (bottom - top) * y_max / y_span
+            canvas.create_line(left, zero_y, right, zero_y, fill="#586f83")
         canvas.create_text(13, top, text="V", fill="#dae4ee")
-        canvas.create_text(mid, bottom + 29, text="相对触发时间 (ms)" if trigger == "AWG_PE" else "采样时间 (ms)",
+        canvas.create_text(mid, bottom + 29, text="相对触发时间 (ms)" if triggered else "采样时间 (ms)",
                            fill="#dae4ee")
-        if not samples:
+        if not traces:
             return
-        if trigger == "AWG_PE":
-            canvas.create_line(mid, top, mid, bottom, fill="#ffd27a", dash=(4, 4))
-        points = []
+        if triggered and x_min <= x_zero <= x_max:
+            trigger_x = left + (right - left) * (x_zero - x_min) / x_span
+            canvas.create_line(trigger_x, top, trigger_x, bottom, fill="#ffd27a", dash=(4, 4))
         columns = right - left
-        for column in range(columns):
-            first = column * len(samples) // columns
-            last = max(first + 1, (column + 1) * len(samples) // columns)
-            segment = samples[first:last]
-            extrema = sorted((min(range(len(segment)), key=segment.__getitem__),
-                              max(range(len(segment)), key=segment.__getitem__)))
-            for index in extrema:
-                volts = max(-limit, min(limit, segment[index]))
-                points.extend((left + column, top + (bottom - top) * (1 - volts / limit) / 2))
-        canvas.create_line(*points, fill="#56e2bf", width=1.4)
+        for channel, samples, color in zip(CHANNELS, traces, TRACE_COLORS):
+            points = self.trace_points(samples, left, columns, top, bottom)
+            self.draw_clipped_trace(points, top, bottom, channel, color)
+
+    def trace_points(self, samples, left, width, top, bottom):
+        x_min, x_max = self.view_x
+        y_min, y_max = self.view_y
+        count = len(samples)
+        start = max(0, int(x_min * count))
+        stop = min(count, int(x_max * count) + 1)
+        bucket_size = max(1, int(count * (x_max - x_min) / width))
+        for first in range(start, stop, bucket_size):
+            segment = samples[first:min(first + bucket_size, stop)]
+            if len(segment) > 1:
+                indices = sorted({min(range(len(segment)), key=segment.__getitem__),
+                                  max(range(len(segment)), key=segment.__getitem__)})
+            else:
+                indices = (0,)
+            for index in indices:
+                fraction = ((first + index) / count - x_min) / (x_max - x_min)
+                x = left + width * max(0, min(1, fraction))
+                y = top + (bottom - top) * (y_max - segment[index]) / (y_max - y_min)
+                yield x, y
+
+    def draw_clipped_trace(self, points, top, bottom, channel, color):
+        points = iter(points)
+        previous = next(points, None)
+        line = []
+        for current in points:
+            x0, y0 = previous
+            x1, y1 = current
+            previous = current
+            if max(y0, y1) < top or min(y0, y1) > bottom:
+                continue
+            clipped_y0 = max(top, min(bottom, y0))
+            clipped_y1 = max(top, min(bottom, y1))
+            if y0 != y1:
+                slope = (x1 - x0) / (y1 - y0)
+                x0, x1 = x0 + slope * (clipped_y0 - y0), x1 + slope * (clipped_y1 - y1)
+            if line and line[-2:] != [x0, clipped_y0]:
+                self.plot.create_line(*line, fill=color, width=1.4, tags=(f"trace{channel}",))
+                line = []
+            if not line:
+                line.extend((x0, clipped_y0))
+            line.extend((x1, clipped_y1))
+        if line:
+            self.plot.create_line(*line, fill=color, width=1.4, tags=(f"trace{channel}",))
+
+    def set_scope_time_text(self, text):
+        self.scope_time.config(state="normal")
+        self.scope_time.delete(0, "end")
+        self.scope_time.insert(0, text)
+
+    def select_scope_rate(self, _event=None):
+        selection = self.rate_selector.get()
+        if selection == AUTO_RATE:
+            if self.auto_timebase is not None:
+                self.set_scope_time_text(self.auto_timebase)
+                self.auto_timebase = None
+        else:
+            if self.auto_timebase is None:
+                self.auto_timebase = self.scope_time.get()
+            ms_per_div = SCOPE_MS_PER_DIV[0] * RATE_PRESETS[selection]
+            self.set_scope_time_text(f"{ms_per_div:.12g}")
+            self.scope_time.config(state="readonly")
+        self.apply_scope_timebase()
+
+    def apply_scope_timebase(self, _event=None):
+        settings = self.scope_settings()
+        if settings is not None:
+            self.request_timebase(settings[1])
+
+    def request_timebase(self, ms_per_div):
+        rate = ADC_RATE / scope_decimation(ms_per_div) / 1_000_000
+        if self.scope_running and not self.scope_stopping:
+            self.timebase_updates.put(ms_per_div)
+            self.scope_status.set(f"正在调整采样率至 {rate:.7g} MS/s…")
+        else:
+            self.scope_status.set(f"下次采集使用 {rate:.7g} MS/s。")
 
     def scope_settings(self):
+        input_ranges = tuple(self.scope_ranges[channel].get() for channel in CHANNELS)
+        selection = self.rate_selector.get()
+        if selection != AUTO_RATE:
+            return input_ranges, SCOPE_MS_PER_DIV[0] * RATE_PRESETS[selection]
         try:
             ms_per_div = float(self.scope_time.get())
         except ValueError:
@@ -363,10 +619,10 @@ class GeneratorApp:
         if not low <= ms_per_div <= high:
             self.scope_status.set(f"时基范围为 {low:g}–{high:g} ms/格。")
             return None
-        return self.scope_range.get(), ms_per_div
+        return input_ranges, ms_per_div
 
     def publish_scope(self, *frame):
-        self.events.put(("scope", frame, True))
+        self.events.put(("scope", None, frame, True))
 
     def toggle_scope(self):
         if self.scope_running:
@@ -375,13 +631,14 @@ class GeneratorApp:
         host = self.address()
         settings = self.scope_settings()
         if host and settings:
-            self.scope_status.set("正在采集 IN1…")
+            self.scope_status.set("正在采集 IN1 和 IN2…")
             self.scope_running = True
             self.scope_cancel.clear()
+            self.timebase_updates = queue.Queue()
             self.refresh_controls()
 
             def observe():
-                return observe_input(host, settings, self.scope_cancel, self.publish_scope)
+                return observe_input(host, settings, self.scope_cancel, self.publish_scope, self.timebase_updates)
 
             self.run_worker(observe, "scope_done")
 
@@ -391,35 +648,39 @@ class GeneratorApp:
         self.refresh_controls()
 
     def refresh_controls(self):
-        generator_busy = self.action is not None or self.pending_sync is not None
-        generator_ready = not generator_busy and not self.closing
-        for widget in (self.connect_button, self.start_button):
-            widget.config(state="normal" if generator_ready else "disabled")
-        self.host.config(state="normal" if generator_ready and not self.scope_running else "disabled")
-        can_stop_output = (generator_ready or self.pending_sync is not None
-                           or self.action == "output" and not self.cancel.is_set())
-        self.stop_button.config(state="normal" if can_stop_output else "disabled")
+        busy = self.connecting or any(self.actions.values()) or self.pending_sync is not None or self.scope_running
+        self.host.config(state="disabled" if busy or self.closing else "normal")
+        self.connect_button.config(state="disabled" if self.connecting or self.closing else "normal")
+        for channel, action in self.actions.items():
+            pending = channel == 1 and self.pending_sync is not None
+            ready = action is None and not pending and not self.closing
+            self.start_buttons[channel].config(state="normal" if ready else "disabled")
+            can_stop = ready or pending or (action == "output" and not self.cancel[channel].is_set())
+            self.stop_buttons[channel].config(state="normal" if can_stop else "disabled")
+            suffix = " · 输出中" if action == "output" and not self.cancel[channel].is_set() else ""
+            self.output_tabs.tab(channel - 1, text=f"OUT{channel}{suffix}")
         can_observe = not (self.sync_running or self.scope_stopping or self.closing)
         self.scope_button.config(text="停止观察" if self.scope_running else "开始观察",
                                  state="normal" if can_observe else "disabled")
 
-    def run_worker(self, task, completion_event):
+    def run_worker(self, task, completion_event, channel=None):
         def worker():
             try:
-                self.events.put((completion_event, task(), True))
+                self.events.put((completion_event, channel, task(), True))
             except Exception as error:
-                self.events.put((completion_event, str(error), False))
+                self.events.put((completion_event, channel, str(error), False))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def launch(self, action, task, *, sync=False):
-        if self.action is not None:
+    def launch(self, channel, action, task, *, sync=False):
+        if self.actions[channel] is not None:
             return
-        self.action = action
-        self.sync_running = sync
-        self.cancel.clear()
+        self.actions[channel] = action
+        if channel == 1:
+            self.sync_running = sync
+        self.cancel[channel].clear()
         self.refresh_controls()
-        self.run_worker(task, "done")
+        self.run_worker(task, "done", channel)
 
     def address(self):
         host = self.host.get().strip()
@@ -435,100 +696,114 @@ class GeneratorApp:
         def check():
             with scpi_session(host, PORT) as (query, _):
                 board = query("SYST:BRD:NAME?").strip('"')
-                state = "开启" if switch_is_on(query) else "关闭"
-                return f"已连接 {board} · OUT1 {state}"
+                states = ["开启" if switch_is_on(query, f"OUTPUT{channel}:STATE?") else "关闭"
+                          for channel in CHANNELS]
+                return f"已连接 {board} · OUT1 {states[0]} · OUT2 {states[1]}"
 
         self.status.set("正在检查连接…")
-        self.launch("connect", check)
+        self.connecting = True
+        self.refresh_controls()
+        self.run_worker(check, "connect_done")
 
-    def output_levels(self):
-        low, high, bias = (float(self.entries[key].get()) for key in ("low", "high", "bias"))
+    def output_levels(self, channel):
+        entries = self.entries[channel]
+        low, high, bias = (float(entries[key].get()) for key in ("low", "high", "bias"))
         return low + bias, high + bias
 
-    def update_level_preview(self, _event=None):
+    def update_level_preview(self, channel):
+        preview = self.level_previews[channel]
         try:
-            low, high = self.output_levels()
+            low, high = self.output_levels(channel)
             if not isfinite(low) or not isfinite(high):
                 raise ValueError()
         except ValueError:
-            self.level_preview.set("请输入有效的电平和偏置。")
+            preview.set("请输入有效的电平和偏置。")
             return
         warning = "" if -1 <= low < high <= 1 else "（须满足低电平 < 高电平，且在 ±1 V 内）"
-        self.level_preview.set(f"叠加偏置后：{low:g} 至 {high:g} V{warning}")
+        preview.set(f"叠加偏置后：{low:g} 至 {high:g} V{warning}")
 
-    def start(self):
+    def start(self, channel):
         host = self.address()
         if not host:
             return
+        status = self.output_status[channel]
+        entries = self.entries[channel]
         try:
-            frequency, duty, seconds = (float(self.entries[key].get()) for key in ("frequency", "duty", "seconds"))
-            low, high = self.output_levels()
+            frequency, duty, seconds = (float(entries[key].get()) for key in ("frequency", "duty", "seconds"))
+            low, high = self.output_levels(channel)
             if not all(isfinite(value) for value in (frequency, low, high, duty, seconds)):
                 raise ValueError()
         except ValueError:
-            self.status.set("请在参数框内填写有效数字。")
+            status.set("请在参数框内填写有效数字。")
             return
         if not 0.01 <= frequency <= 50_000_000:
-            self.status.set("频率须在 0.01 至 50,000,000 Hz 之间。")
+            status.set("频率须在 0.01 至 50,000,000 Hz 之间。")
         elif not -1 <= low < high <= 1:
-            self.status.set("叠加偏置后的高低电平须在 ±1 V 内，高电平须大于低电平。")
+            status.set("叠加偏置后的高低电平须在 ±1 V 内，高电平须大于低电平。")
         elif not 0 < duty < 100:
-            self.status.set("占空比须大于 0% 且小于 100%。")
+            status.set("占空比须大于 0% 且小于 100%。")
         elif not 1 <= seconds <= threading.TIMEOUT_MAX:
-            self.status.set("时长须至少为 1 秒，且在系统计时范围内。")
+            status.set("时长须至少为 1 秒，且在系统计时范围内。")
         else:
-            settings = self.scope_settings() if self.sync_output.get() else None
-            if self.sync_output.get() and settings is None:
+            synced = channel == 1 and self.sync_output.get()
+            settings = self.scope_settings() if synced else None
+            if synced and settings is None:
                 return
             def begin_output():
                 if settings is not None:
                     self.scope_frame = None
                     self.draw_scope()
                     self.scope_status.set("等待 OUT1 触发，输出结束后显示本次采样。")
-                self.status.set("正在写入并核对板上参数…")
-                self.launch("output", lambda: output_square(
-                    host, frequency, low, high, duty, seconds, self.cancel,
-                    lambda message: self.events.put(("progress", message, True)),
+                status.set("正在写入并核对板上参数…")
+                self.launch(channel, "output", lambda: output_square(
+                    host, channel, frequency, low, high, duty, seconds, self.cancel[channel],
+                    lambda message: self.events.put(("progress", channel, message, True)),
                     scope_settings=settings, publish=self.publish_scope,
                 ), sync=settings is not None)
 
             if settings is not None and self.scope_running:
                 self.pending_sync = begin_output
-                self.status.set("正在停止自由刷新，随后启动同步输出…")
+                status.set("正在停止自由刷新，随后启动同步输出…")
                 self.stop_scope()
             else:
                 begin_output()
 
-    def stop(self):
-        if self.pending_sync is not None:
+    def stop(self, channel):
+        status = self.output_status[channel]
+        action = self.actions[channel]
+        if channel == 1 and self.pending_sync is not None:
             self.pending_sync = None
-            self.status.set("已取消同步输出。")
+            status.set("已取消同步输出。")
             self.refresh_controls()
             return
-        if self.action == "output":
-            self.cancel.set()
+        if action == "output":
+            self.cancel[channel].set()
             self.refresh_controls()
-            self.status.set("正在停止并确认 OUT1 状态…")
-        elif self.action is None:
+            status.set(f"正在停止并确认 OUT{channel} 状态…")
+        elif action is None:
             host = self.address()
             if not host:
                 return
 
             def stop_output():
-                turn_off(host)
-                return "OUT1 已确认关闭。"
+                turn_off(host, channel)
+                return f"OUT{channel} 已确认关闭。"
 
-            self.status.set("正在关闭 OUT1…")
-            self.launch("stop", stop_output)
+            status.set(f"正在关闭 OUT{channel}…")
+            self.launch(channel, "stop", stop_output)
+
+    def is_idle(self):
+        return not (self.connecting or self.scope_running or any(self.actions.values()))
 
     def close(self):
-        if self.action is None and not self.scope_running:
+        if self.is_idle():
             self.root.destroy()
             return
         self.closing = True
         self.pending_sync = None
-        if self.action == "output":
-            self.stop()
+        for channel, action in self.actions.items():
+            if action == "output":
+                self.stop(channel)
         if self.scope_running:
             self.stop_scope()
         self.refresh_controls()
@@ -536,39 +811,52 @@ class GeneratorApp:
     def poll(self):
         while True:
             try:
-                kind, message, success = self.events.get_nowait()
+                kind, channel, message, success = self.events.get_nowait()
             except queue.Empty:
                 break
             if kind == "progress":
-                if not self.cancel.is_set():
-                    self.status.set(message)
+                if not self.cancel[channel].is_set():
+                    self.output_status[channel].set(message)
                 continue
             if kind == "scope":
                 self.scope_frame = message
-                samples, rate, _, trigger = message
+                traces, rate, input_ranges, trigger = message
                 label = "OUT1 同步" if trigger == "AWG_PE" else "自由刷新"
-                self.scope_status.set(f"{label} · {len(samples) / rate * 100:.4g} ms/格 · "
-                                      f"{max(samples) - min(samples):.4g} Vpp")
-                self.draw_scope()
+                vpp = " · ".join(f"IN{index} {max(samples) - min(samples):.4g} Vpp"
+                                 for index, samples in zip(CHANNELS, traces))
+                self.scope_status.set(f"{label} · {rate / 1_000_000:.7g} MS/s · "
+                                      f"{TABLE_SIZE / rate * 100:.4g} ms/格 · {vpp}")
+                key = (rate, input_ranges, trigger)
+                previous_key, self.view_key = self.view_key, key
+                if previous_key is None or key[1:] != previous_key[1:]:
+                    self.reset_view()
+                else:
+                    if rate != previous_key[0]:
+                        self.view_x = (0.0, 1.0)
+                    self.draw_scope()
                 continue
             if kind == "scope_done":
                 self.scope_running = self.scope_stopping = False
-                self.scope_status.set("观察已停止。" if success else f"IN1 采集失败 · {message}")
+                self.scope_status.set("观察已停止。" if success else f"采集失败 · {message}")
                 pending, self.pending_sync = self.pending_sync, None
                 if pending is not None:
                     if success:
                         pending()
                     else:
-                        self.status.set("IN1 未确认停止，已取消同步输出。")
+                        self.output_status[1].set("采集未确认停止，已取消同步输出。")
+            elif kind == "connect_done":
+                self.connecting = False
+                self.status.set(message if success else f"连接失败 · {message}")
             else:
-                if self.sync_running and self.scope_status.get().startswith("等待 OUT1"):
-                    self.scope_status.set("本次无同步波形。")
-                self.action = None
-                self.sync_running = False
-                self.status.set(message if success else f"操作失败 · {message}")
+                if channel == 1:
+                    if self.sync_running and self.scope_status.get().startswith("等待 OUT1"):
+                        self.scope_status.set("本次无同步波形。")
+                    self.sync_running = False
+                self.actions[channel] = None
+                self.output_status[channel].set(message if success else f"操作失败 · {message}")
             if not success:
                 self.closing = False
-            if self.closing and self.action is None and not self.scope_running:
+            if self.closing and self.is_idle():
                 self.root.destroy()
                 return
             self.refresh_controls()
