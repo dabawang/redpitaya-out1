@@ -3,7 +3,7 @@ import queue
 import threading
 import tkinter as tk
 from contextlib import contextmanager
-from math import isclose, isfinite, sin, tau
+from math import acos, ceil, cos, isclose, isfinite, pi, sin, tau
 from time import monotonic
 from tkinter import ttk
 
@@ -74,6 +74,9 @@ SCOPE_MS_PER_DIV = (TABLE_SIZE / ADC_RATE * 100, TABLE_SIZE * 65536 / ADC_RATE *
 CHANNELS = (1, 2)
 TRACE_COLORS = ("#56e2bf", "#70aaff")
 WAVEFORMS = ("方波", "直流", "正弦波", "单脉冲", "锯齿波", "三角波")
+EDGE_WAVEFORMS = ("方波", "单脉冲")
+# Fraction of a full raised-cosine transition between its 10% and 90% points.
+EDGE_10_TO_90 = 1 - 2 * acos(0.8) / pi
 AUTO_RATE = "自动"
 RATE_PRESETS = {
     f"{ADC_RATE / decimation / 1_000_000:.7g}": decimation
@@ -173,12 +176,33 @@ def turn_off(host, channel):
             raise RuntimeError(f"板子未确认 OUT{channel} 关闭。")
 
 
-def waveform_table(waveform, low, high, duty):
+def edge_intervals(frequency, duty, edge_ns):
+    if not isfinite(edge_ns) or edge_ns < 0:
+        raise ValueError("边沿时间须填写非负数。")
+    high_count = min(TABLE_SIZE - 1, max(1, round(TABLE_SIZE * duty / 100)))
+    if edge_ns == 0:
+        return high_count, 0
+    max_intervals = min(high_count, TABLE_SIZE - high_count)
+    max_edge_ns = max_intervals * EDGE_10_TO_90 / (frequency * TABLE_SIZE) * 1e9
+    if edge_ns > max_edge_ns:
+        raise ValueError(f"当前频率和占空比下边沿时间最多 {max_edge_ns:.4g} ns。")
+    intervals = min(max_intervals, ceil(edge_ns / max_edge_ns * max_intervals))
+    return high_count, intervals
+
+
+def waveform_table(waveform, low, high, duty, *, frequency=1.0, edge_ns=0.0):
     if waveform == "直流":
         return [high] * TABLE_SIZE
-    if waveform in ("方波", "单脉冲"):
-        high_count = min(TABLE_SIZE - 1, max(1, round(TABLE_SIZE * duty / 100)))
-        return [high] * high_count + [low] * (TABLE_SIZE - high_count)
+    if waveform in EDGE_WAVEFORMS:
+        high_count, intervals = edge_intervals(frequency, duty, edge_ns)
+        if not intervals:
+            return [high] * high_count + [low] * (TABLE_SIZE - high_count)
+        span = high - low
+        ramp = [(1 - cos(pi * index / intervals)) / 2 for index in range(intervals)]
+        rise = [low + span * fraction for fraction in ramp]
+        fall = [high - span * fraction for fraction in ramp]
+        return (rise + [high] * (high_count - intervals)
+                + fall + [low] * (TABLE_SIZE - high_count - intervals))
     span = high - low
     if waveform == "正弦波":
         return [low + span * (1 + sin(tau * index / TABLE_SIZE)) / 2 for index in range(TABLE_SIZE)]
@@ -190,11 +214,11 @@ def waveform_table(waveform, low, high, duty):
 
 
 def output_waveform(host, channel, waveform, frequency, low, high, duty, seconds, cancel, report,
-                    scope_settings=None, publish=None):
+                    scope_settings=None, publish=None, edge_ns=0.0):
     source = f"SOUR{channel}"
     output = f"OUTPUT{channel}:STATE"
     scale = max(abs(low), abs(high)) or 1.0
-    levels = waveform_table(waveform, low / scale, high / scale, duty)
+    levels = waveform_table(waveform, low / scale, high / scale, duty, frequency=frequency, edge_ns=edge_ns)
     table = ",".join(format(level, ".9g") for level in levels)
     expected = dict(frequency_hz=frequency, amplitude_v=scale, offset_v=0.0, template=levels)
     periods = frequency * seconds
@@ -271,8 +295,8 @@ class GeneratorApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Red Pitaya 波形发生器与示波器")
-        self.root.geometry("1130x650")
-        self.root.minsize(960, 620)
+        self.root.geometry("1130x680")
+        self.root.minsize(960, 650)
         self.events = queue.Queue()
         self.cancel = {channel: threading.Event() for channel in CHANNELS}
         self.actions = dict.fromkeys(CHANNELS)
@@ -335,6 +359,7 @@ class GeneratorApp:
             ("bias", "偏置电压", "0", "V"),
             ("duty", "占空比", "50", "%"),
             ("width", "高电平脉宽", "1", "ms"),
+            ("edge", "边沿 10–90%", "200", "ns"),
             ("seconds", "输出时长", "10", "秒"),
         ), start=1):
             ttk.Label(settings, text=label).grid(row=row, column=0, sticky="w", padx=(0, 20), pady=3)
@@ -752,6 +777,7 @@ class GeneratorApp:
             "dc": waveform != "直流",
             "duty": waveform != "方波",
             "width": waveform != "单脉冲",
+            "edge": waveform not in EDGE_WAVEFORMS,
             "seconds": waveform == "单脉冲",
         }
         for key, disabled in inactive.items():
@@ -795,6 +821,7 @@ class GeneratorApp:
                 seconds = float(entries["seconds"].get())
                 frequency = 1.0 if dc else float(entries["frequency"].get())
             duty = float(entries["duty"].get()) if waveform == "方波" else 50.0
+            edge_ns = float(entries["edge"].get()) if waveform in EDGE_WAVEFORMS else 0.0
             low, high = self.output_levels(channel)
             if not all(isfinite(value) for value in (frequency, low, high, duty, seconds)):
                 raise ValueError()
@@ -812,6 +839,12 @@ class GeneratorApp:
         elif not pulse and not 1 <= seconds <= threading.TIMEOUT_MAX:
             status.set("时长须至少为 1 秒，且在系统计时范围内。")
         else:
+            if waveform in EDGE_WAVEFORMS:
+                try:
+                    edge_intervals(frequency, duty, edge_ns)
+                except ValueError as error:
+                    status.set(str(error))
+                    return
             synced = channel == 1 and self.sync_output.get()
             settings = self.scope_settings() if synced else None
             if synced and settings is None:
@@ -825,7 +858,7 @@ class GeneratorApp:
                 self.launch(channel, "output", lambda: output_waveform(
                     host, channel, waveform, frequency, low, high, duty, seconds, self.cancel[channel],
                     lambda message: self.events.put(("progress", channel, message, True)),
-                    scope_settings=settings, publish=self.publish_scope,
+                    scope_settings=settings, publish=self.publish_scope, edge_ns=edge_ns,
                 ), sync=settings is not None)
 
             if settings is not None and self.scope_running:
